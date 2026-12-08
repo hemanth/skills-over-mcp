@@ -54,6 +54,62 @@ skills/
 └── deploy-service/SKILL.md    # Pre-flight → staging → canary → monitoring
 ```
 
+## Mount as a Filesystem (`openai/mcpfs`) *(Experimental)*
+
+> **Experimental:** `openai/mcpfs` is an early developer preview (read-only Linux FUSE 3 / virtio-fs mount). Use with trusted MCP servers only.
+
+![mcpfs explainer](examples/mcpfs/mcpfs-explainer.gif)
+
+`skills-over-mcp` is directly compatible with [`openai/mcpfs`](https://github.com/openai/mcpfs), which mounts MCP servers as a read-only Linux FUSE / QEMU virtio-fs filesystem exposing `skills/`, `resources/`, and `tools/`.
+
+- **Skills (`skills/<slug>/SKILL.md`)**: Every skill is served deterministically with `skill://<slug>/SKILL.md` URIs, `mimeType: "text/markdown"`, byte `size`, and `sha256:` digests in `skill://index.json`.
+- **Tools (`tools/`)**: `create_branch` and `run_tests` declare strict JSON Schemas (`additionalProperties: false`, `enum`, `default`, `required`) so `mcpfs` generates ergonomic `--flag` CLI scripts.
+- **Transports**: Supports both Streamable HTTP (`npm run server`) and `stdio://` (`npm run server:stdio` / `node dist/server.js --stdio`).
+
+### Linux (direct `mcpfs-fusefs`)
+
+```bash
+# Local stdio:// mount (default)
+./examples/mcpfs/mount-skills.sh
+
+# Or mount against a running Streamable HTTP server
+npm run server &
+./examples/mcpfs/mount-skills.sh http /tmp/skills-mcp http://localhost:3001/mcp
+```
+
+Explore and invoke the mounted MCP server with standard Unix tools:
+
+```bash
+ls /tmp/skills-mcp/skills
+cat /tmp/skills-mcp/skills/git-workflow/SKILL.md
+rg "Conventional Commits" /tmp/skills-mcp/skills
+/tmp/skills-mcp/tools/run_tests --suite unit
+
+# Unmount when done
+./examples/mcpfs/mount-skills.sh --unmount /tmp/skills-mcp
+```
+
+### macOS (one-command Linux FUSE container)
+
+Because `mcpfs-fusefs` requires Linux FUSE 3, macOS developers can run the included container recipe via Docker Desktop, OrbStack, or Colima:
+
+```bash
+docker build -f examples/mcpfs/Dockerfile.mcpfs -t skills-over-mcp-mcpfs .
+docker run --rm -it \
+  --device /dev/fuse \
+  --cap-add SYS_ADMIN \
+  --security-opt apparmor:unconfined \
+  skills-over-mcp-mcpfs
+```
+
+## Tests
+
+```bash
+npm test
+```
+
+Runs `tests/mcpfs-compat.test.ts` to verify the full MCP JSON-RPC catalog handshake (`initialize` → `resources/list` → `resources/read` → `tools/list` → `tools/call`) over both Streamable HTTP and `stdio://`, including deterministic slugs, `text/markdown` MIME types, SHA-256 digest parity, path-traversal protection, and tool schemas.
+
 ## Deploy
 
 ```bash

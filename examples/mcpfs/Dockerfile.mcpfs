@@ -1,0 +1,54 @@
+# Minimal Linux FUSE 3 container for mounting `skills-over-mcp` with `openai/mcpfs`.
+# Ideal for macOS developers (Docker Desktop, OrbStack, or Colima).
+#
+# Build (from the repository root):
+#   docker build -f examples/mcpfs/Dockerfile.mcpfs -t skills-over-mcp-mcpfs .
+#
+# Run the one-shot demo (mount via stdio:// -> ls / cat / rg / tool call -> unmount):
+#   docker run --rm -it \
+#     --device /dev/fuse \
+#     --cap-add SYS_ADMIN \
+#     --security-opt apparmor:unconfined \
+#     skills-over-mcp-mcpfs
+#
+# Interactive shell with FUSE enabled:
+#   docker run --rm -it \
+#     --device /dev/fuse \
+#     --cap-add SYS_ADMIN \
+#     --security-opt apparmor:unconfined \
+#     skills-over-mcp-mcpfs bash
+
+FROM rust:1.86-bookworm AS mcpfs-builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git \
+      pkg-config \
+      libfuse3-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+RUN git clone --depth 1 https://github.com/openai/mcpfs.git . \
+    && cargo build --release --bin mcpfs-fusefs
+
+FROM node:22-bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      fuse3 \
+      libfuse3-3 \
+      ripgrep \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=mcpfs-builder /src/target/release/mcpfs-fusefs /usr/local/bin/mcpfs-fusefs
+
+WORKDIR /app
+COPY package.json package-lock.json tsconfig.json ./
+RUN npm ci
+
+COPY src ./src
+COPY skills ./skills
+COPY examples ./examples
+
+RUN npm run build && chmod +x /app/examples/mcpfs/mount-skills.sh
+
+CMD ["/app/examples/mcpfs/mount-skills.sh", "--demo", "stdio", "/tmp/skills-mcp"]

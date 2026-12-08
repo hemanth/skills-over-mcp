@@ -5,9 +5,11 @@
   "type": "module",
   "scripts": {
     "server": "tsx src/server.ts",
+    "server:stdio": "tsx src/server.ts --stdio",
     "client": "tsx src/client.ts",
     "web": "tsx src/web.ts",
     "build": "tsc",
+    "test": "npm run build && tsx --test tests/*.test.ts",
     "deploy": "wrangler deploy"
   },
   "dependencies": {

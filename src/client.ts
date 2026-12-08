@@ -44,7 +44,7 @@ async function main() {
   // In production, servers may run remotely via SSE or HTTP.
   const transport = new StdioClientTransport({
     command: "npx",
-    args: ["tsx", "src/server.ts"],
+    args: ["tsx", "src/server.ts", "--stdio"],
   });
 
   const client = new Client(

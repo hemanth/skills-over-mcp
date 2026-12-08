@@ -1,19 +1,24 @@
 /**
- * Skills Over MCP — Demo Server (HTTP Streaming Transport)
+ * Skills Over MCP — Demo Server (Streamable HTTP & Stdio Transports)
  *
- * This MCP server demonstrates the "Skills Over MCP" pattern (SEP-2640).
+ * This MCP server demonstrates the "Skills Over MCP" pattern (SEP-2640) and
+ * is directly compatible with `openai/mcpfs` (FUSE / virtio-fs mounts).
  * Skills are served as standard MCP Resources using the `skill://` URI scheme.
  *
- * Transport: Streamable HTTP on port 3001 at /mcp
+ * Transports:
+ *   - Streamable HTTP (default): http://localhost:3001/mcp  (PORT env or --port)
+ *   - Stdio (--stdio):           for local clients & `mcpfs-fusefs mount stdio://`
  *
  * Protocol flow:
- *   1. Client connects via HTTP POST/GET to /mcp
- *   2. Server declares `capabilities.resources` (and the skills extension)
+ *   1. Client connects via Streamable HTTP (/mcp) or stdio (--stdio)
+ *   2. Server declares `capabilities.resources` and `capabilities.tools`
  *   3. Client calls `resources/list` to discover skill resources
  *   4. Client calls `resources/read` with a `skill://` URI to fetch content
+ *   5. Client calls `tools/list` & `tools/call` to execute workflow tools
  */
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   CallToolRequestSchema,
@@ -21,8 +26,8 @@ import {
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { createServer } from "node:http";
-import { randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage, type Server as HttpServer } from "node:http";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,15 +37,32 @@ import { fileURLToPath } from "node:url";
 // ---------------------------------------------------------------------------
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const SKILLS_DIR = path.resolve(__dirname, "../skills");
-const MCP_PORT = 3001;
+export const SKILLS_DIR = path.resolve(__dirname, "../skills");
+const DEFAULT_MCP_PORT = 3001;
+const VALID_SUITES = ["unit", "integration", "all"] as const;
+
+export interface SkillIndexEntry {
+  name: string;
+  type: "skill-md";
+  description: string;
+  url: string;
+  size: number;
+  digest: string;
+}
+
+export interface SkillIndex {
+  $schema: string;
+  skills: SkillIndexEntry[];
+}
 
 // ---------------------------------------------------------------------------
-// Helper — recursively list all files under a directory.
+// Helper — recursively list all files under a directory in deterministic order.
 // ---------------------------------------------------------------------------
-function walkSync(dir: string, filelist: string[] = []): string[] {
+export function walkSync(dir: string, filelist: string[] = []): string[] {
   if (!fs.existsSync(dir)) return filelist;
-  for (const entry of fs.readdirSync(dir)) {
+  const entries = fs.readdirSync(dir).sort((a, b) => a.localeCompare(b));
+  for (const entry of entries) {
+    if (entry.startsWith(".")) continue;
     const full = path.join(dir, entry);
     if (fs.statSync(full).isDirectory()) {
       walkSync(full, filelist);
@@ -52,9 +74,49 @@ function walkSync(dir: string, filelist: string[] = []): string[] {
 }
 
 // ---------------------------------------------------------------------------
+// Helper — convert a skill directory name into a deterministic URL/FS slug.
+// ---------------------------------------------------------------------------
+export function toSkillSlug(segment: string): string {
+  return segment
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+// ---------------------------------------------------------------------------
+// Helper — compute SHA-256 digest in the `sha256:<64-hex>` format used by mcpfs.
+// ---------------------------------------------------------------------------
+export function sha256Digest(content: string | Buffer): string {
+  const hash = createHash("sha256").update(content).digest("hex");
+  return `sha256:${hash}`;
+}
+
+// ---------------------------------------------------------------------------
+// Helper — infer MIME type for skill resources.
+// ---------------------------------------------------------------------------
+export function mimeTypeForPath(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  switch (ext) {
+    case ".md":
+    case ".markdown":
+      return "text/markdown";
+    case ".json":
+      return "application/json";
+    case ".yaml":
+    case ".yml":
+      return "application/yaml";
+    case ".txt":
+      return "text/plain";
+    default:
+      return "text/markdown";
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Helper — parse simple YAML frontmatter from a markdown file.
 // ---------------------------------------------------------------------------
-function parseFrontmatter(content: string): { name: string; description: string } {
+export function parseFrontmatter(content: string): { name: string; description: string } {
   const nameMatch = content.match(/^name:\s*(.+)$/m);
   const descMatch = content.match(/^description:\s*(.+)$/m);
   return {
@@ -64,24 +126,68 @@ function parseFrontmatter(content: string): { name: string; description: string 
 }
 
 // ---------------------------------------------------------------------------
+// Helper — build canonical POSIX relative path for a skill file and ensure
+// zero collisions across slugs.
+// ---------------------------------------------------------------------------
+function toCanonicalSkillPath(skillsDir: string, file: string): string {
+  const relPath = path.relative(skillsDir, file);
+  const parts = relPath.split(path.sep);
+  const [skillDir, ...rest] = parts;
+  const slug = toSkillSlug(skillDir);
+  return [slug, ...rest].join("/");
+}
+
+// ---------------------------------------------------------------------------
+// Helper — safely resolve a `skill://` URI under SKILLS_DIR (blocks traversal).
+// ---------------------------------------------------------------------------
+function resolveSkillFile(skillsDir: string, uri: string): string | null {
+  if (!uri.startsWith("skill://")) return null;
+  const relPath = uri.slice("skill://".length);
+  if (!relPath || relPath.startsWith("/") || relPath.includes("\0")) {
+    return null;
+  }
+  const normalizedBase = path.resolve(skillsDir);
+  const fullPath = path.resolve(normalizedBase, relPath);
+  if (
+    fullPath !== normalizedBase &&
+    !fullPath.startsWith(normalizedBase + path.sep)
+  ) {
+    return null;
+  }
+  if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+    return fullPath;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
 // Build skill://index.json — the discovery index.
 // ---------------------------------------------------------------------------
-function buildSkillIndex(): object {
-  const skills: Array<{ name: string; type: string; description: string; url: string }> = [];
-  const files = walkSync(SKILLS_DIR);
+export function buildSkillIndex(skillsDir: string = SKILLS_DIR): SkillIndex {
+  const skills: SkillIndexEntry[] = [];
+  const seenUrls = new Set<string>();
+  const files = walkSync(skillsDir);
 
   for (const file of files) {
     if (!file.endsWith("SKILL.md")) continue;
-    const relPath = path.relative(SKILLS_DIR, file);
+    const posixPath = toCanonicalSkillPath(skillsDir, file);
+    const url = `skill://${posixPath}`;
+    if (seenUrls.has(url)) {
+      throw new Error(`Duplicate skill URI detected: ${url}`);
+    }
+    seenUrls.add(url);
+
     const content = fs.readFileSync(file, "utf-8");
     const meta = parseFrontmatter(content);
-    const posixPath = relPath.split(path.sep).join("/");
+    const slug = posixPath.split("/")[0];
 
     skills.push({
-      name: meta.name,
+      name: toSkillSlug(meta.name) || slug,
       type: "skill-md",
       description: meta.description,
-      url: `skill://${posixPath}`,
+      url,
+      size: Buffer.byteLength(content, "utf-8"),
+      digest: sha256Digest(content),
     });
   }
 
@@ -94,7 +200,7 @@ function buildSkillIndex(): object {
 // ---------------------------------------------------------------------------
 // Create the MCP Server and register handlers.
 // ---------------------------------------------------------------------------
-function createSkillsServer(): Server {
+export function createSkillsServer(skillsDir: string = SKILLS_DIR): Server {
   const server = new Server(
     { name: "skills-demo-server", version: "1.0.0" },
     {
@@ -113,19 +219,23 @@ function createSkillsServer(): Server {
 
   // ── resources/list ──────────────────────────────────────────────────
   server.setRequestHandler(ListResourcesRequestSchema, async () => {
+    const indexJson = JSON.stringify(buildSkillIndex(skillsDir), null, 2);
     const resources: Array<{
       uri: string;
       name: string;
       description: string;
       mimeType: string;
+      size: number;
       annotations: { audience: string[]; priority: number; lastModified: string };
     }> = [];
+    const seenUris = new Set<string>(["skill://index.json"]);
 
     resources.push({
       uri: "skill://index.json",
       name: "skills-index",
       description: "Discovery index listing all available skills on this server",
       mimeType: "application/json",
+      size: Buffer.byteLength(indexJson, "utf-8"),
       annotations: {
         audience: ["assistant", "user"],
         priority: 1.0,
@@ -133,18 +243,23 @@ function createSkillsServer(): Server {
       },
     });
 
-    for (const file of walkSync(SKILLS_DIR)) {
-      const relPath = path.relative(SKILLS_DIR, file);
-      const posixPath = relPath.split(path.sep).join("/");
+    for (const file of walkSync(skillsDir)) {
+      const posixPath = toCanonicalSkillPath(skillsDir, file);
       const uri = `skill://${posixPath}`;
+      if (seenUris.has(uri)) {
+        throw new Error(`Duplicate resource URI detected: ${uri}`);
+      }
+      seenUris.add(uri);
+
       const isSkillMd = file.endsWith("SKILL.md");
+      const content = fs.readFileSync(file, "utf-8");
+      const slug = posixPath.split("/")[0];
 
       let name = posixPath;
       let description = `Supporting file: ${posixPath}`;
       if (isSkillMd) {
-        const content = fs.readFileSync(file, "utf-8");
         const meta = parseFrontmatter(content);
-        name = meta.name;
+        name = toSkillSlug(meta.name) || slug;
         description = meta.description;
       }
 
@@ -152,7 +267,8 @@ function createSkillsServer(): Server {
         uri,
         name,
         description,
-        mimeType: "text/markdown",
+        mimeType: mimeTypeForPath(file),
+        size: Buffer.byteLength(content, "utf-8"),
         annotations: {
           audience: ["assistant"],
           priority: isSkillMd ? 0.8 : 0.3,
@@ -174,27 +290,23 @@ function createSkillsServer(): Server {
           {
             uri,
             mimeType: "application/json",
-            text: JSON.stringify(buildSkillIndex(), null, 2),
+            text: JSON.stringify(buildSkillIndex(skillsDir), null, 2),
           },
         ],
       };
     }
 
-    if (uri.startsWith("skill://")) {
-      const relPath = uri.replace("skill://", "");
-      const fullPath = path.resolve(SKILLS_DIR, relPath);
-
-      if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
-        return {
-          contents: [
-            {
-              uri,
-              mimeType: "text/markdown",
-              text: fs.readFileSync(fullPath, "utf-8"),
-            },
-          ],
-        };
-      }
+    const fullPath = resolveSkillFile(skillsDir, uri);
+    if (fullPath) {
+      return {
+        contents: [
+          {
+            uri,
+            mimeType: mimeTypeForPath(fullPath),
+            text: fs.readFileSync(fullPath, "utf-8"),
+          },
+        ],
+      };
     }
 
     throw new Error(`Resource not found: ${uri}`);
@@ -210,14 +322,16 @@ function createSkillsServer(): Server {
           "Referenced by the git-workflow skill.",
         inputSchema: {
           type: "object" as const,
+          additionalProperties: false,
           properties: {
             branch_name: {
               type: "string",
-              description: "Branch name (e.g. feat/123-add-login)",
+              description: "Branch name following <type>/<ticket>-<slug> (e.g. feat/123-add-login)",
             },
             base: {
               type: "string",
-              description: "Base branch (default: main)",
+              default: "main",
+              description: "Base branch to branch from (default: main)",
             },
           },
           required: ["branch_name"],
@@ -230,12 +344,16 @@ function createSkillsServer(): Server {
           "Referenced by the git-workflow and deploy-service skills.",
         inputSchema: {
           type: "object" as const,
+          additionalProperties: false,
           properties: {
             suite: {
               type: "string",
-              description: "Test suite: unit | integration | all",
+              enum: [...VALID_SUITES],
+              default: "all",
+              description: "Test suite to run: unit, integration, or all",
             },
           },
+          required: [],
         },
       },
     ],
@@ -243,12 +361,27 @@ function createSkillsServer(): Server {
 
   // ── tools/call ──────────────────────────────────────────────────────
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args } = request.params;
+    const { name, arguments: rawArgs } = request.params;
+    const args = (rawArgs ?? {}) as Record<string, unknown>;
 
     switch (name) {
       case "create_branch": {
-        const branchName = (args as Record<string, unknown>)?.branch_name ?? "unnamed";
-        const base = (args as Record<string, unknown>)?.base ?? "main";
+        const branchName = typeof args.branch_name === "string" ? args.branch_name.trim() : "";
+        if (!branchName) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text" as const,
+                text: 'Missing required argument "branch_name".',
+              },
+            ],
+          };
+        }
+        const base =
+          typeof args.base === "string" && args.base.trim().length > 0
+            ? args.base.trim()
+            : "main";
         return {
           content: [
             {
@@ -260,7 +393,21 @@ function createSkillsServer(): Server {
       }
 
       case "run_tests": {
-        const suite = (args as Record<string, unknown>)?.suite ?? "all";
+        const suite =
+          typeof args.suite === "string" && args.suite.trim().length > 0
+            ? args.suite.trim()
+            : "all";
+        if (!VALID_SUITES.includes(suite as (typeof VALID_SUITES)[number])) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text" as const,
+                text: `Invalid suite "${suite}". Expected one of: ${VALID_SUITES.join(", ")}.`,
+              },
+            ],
+          };
+        }
         return {
           content: [
             {
@@ -282,7 +429,7 @@ function createSkillsServer(): Server {
 // ---------------------------------------------------------------------------
 // Read the raw request body as a string.
 // ---------------------------------------------------------------------------
-function readBody(req: import("node:http").IncomingMessage): Promise<string> {
+function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     let data = "";
     req.on("data", (chunk) => (data += chunk));
@@ -292,15 +439,32 @@ function readBody(req: import("node:http").IncomingMessage): Promise<string> {
 }
 
 // ---------------------------------------------------------------------------
+// Start the MCP server over stdio (for local clients & `mcpfs-fusefs mount stdio://`).
+// ---------------------------------------------------------------------------
+export async function startStdioServer(skillsDir: string = SKILLS_DIR): Promise<Server> {
+  const server = createSkillsServer(skillsDir);
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  return server;
+}
+
+// ---------------------------------------------------------------------------
 // Start the HTTP server with Streamable HTTP transport.
 //
 // The MCP Streamable HTTP transport uses:
-//   POST /mcp  — client sends JSON-RPC requests, server responds (or streams SSE)
-//   GET  /mcp  — client opens SSE stream for server-initiated notifications
+//   POST /mcp   — client sends JSON-RPC requests, server responds (or streams SSE)
+//   GET  /mcp   — client opens SSE stream for server-initiated notifications
 //   DELETE /mcp — client terminates the session
 // ---------------------------------------------------------------------------
-async function main() {
-  // Track transports by session ID for stateful connections
+export async function startHttpServer(options?: {
+  port?: number;
+  host?: string;
+  skillsDir?: string;
+  quiet?: boolean;
+}): Promise<{ httpServer: HttpServer; port: number; close: () => Promise<void> }> {
+  const requestedPort = options?.port ?? DEFAULT_MCP_PORT;
+  const host = options?.host ?? "127.0.0.1";
+  const skillsDir = options?.skillsDir ?? SKILLS_DIR;
   const transports = new Map<string, StreamableHTTPServerTransport>();
 
   const httpServer = createServer(async (req, res) => {
@@ -316,7 +480,7 @@ async function main() {
       return;
     }
 
-    const url = new URL(req.url ?? "/", `http://localhost:${MCP_PORT}`);
+    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? `localhost:${requestedPort}`}`);
 
     if (url.pathname !== "/mcp") {
       res.writeHead(404, { "Content-Type": "application/json" });
@@ -329,7 +493,14 @@ async function main() {
 
     if (req.method === "POST") {
       const body = await readBody(req);
-      const parsed = JSON.parse(body);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Invalid JSON body." }));
+        return;
+      }
 
       // Check if this is an existing session
       if (sessionId && transports.has(sessionId)) {
@@ -352,7 +523,7 @@ async function main() {
         if (sid) transports.delete(sid);
       };
 
-      const server = createSkillsServer();
+      const server = createSkillsServer(skillsDir);
       await server.connect(transport);
       await transport.handleRequest(req, res, parsed);
       return;
@@ -386,13 +557,62 @@ async function main() {
     res.end(JSON.stringify({ error: "Method not allowed" }));
   });
 
-  httpServer.listen(MCP_PORT, () => {
-    console.log(`\n⚡ Skills MCP Server (Streamable HTTP)`);
-    console.log(`   http://localhost:${MCP_PORT}/mcp\n`);
+  const actualPort = await new Promise<number>((resolve, reject) => {
+    httpServer.once("error", reject);
+    httpServer.listen(requestedPort, host, () => {
+      const addr = httpServer.address();
+      if (addr && typeof addr === "object") {
+        resolve(addr.port);
+      } else {
+        resolve(requestedPort);
+      }
+    });
   });
+
+  if (!options?.quiet) {
+    console.log(`\n⚡ Skills MCP Server (Streamable HTTP)`);
+    console.log(`   http://localhost:${actualPort}/mcp\n`);
+  }
+
+  const close = async () => {
+    for (const transport of transports.values()) {
+      await transport.close();
+    }
+    transports.clear();
+    await new Promise<void>((resolve, reject) => {
+      httpServer.close((err) => (err ? reject(err) : resolve()));
+    });
+  };
+
+  return { httpServer, port: actualPort, close };
 }
 
-main().catch((err) => {
-  console.error("Fatal error:", err);
-  process.exit(1);
-});
+// ---------------------------------------------------------------------------
+// CLI entry point
+// ---------------------------------------------------------------------------
+async function main() {
+  const args = process.argv.slice(2);
+  if (args.includes("--stdio")) {
+    await startStdioServer();
+    return;
+  }
+
+  let port = Number(process.env.PORT ?? DEFAULT_MCP_PORT);
+  const portFlagIdx = args.indexOf("--port");
+  if (portFlagIdx !== -1 && args[portFlagIdx + 1]) {
+    port = Number(args[portFlagIdx + 1]);
+  }
+  const host = process.env.HOST ?? "0.0.0.0";
+  await startHttpServer({ port, host });
+}
+
+const isMain =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isMain) {
+  main().catch((err) => {
+    console.error("Fatal error:", err);
+    process.exit(1);
+  });
+}
