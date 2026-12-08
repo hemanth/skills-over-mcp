@@ -58,8 +58,6 @@ skills/
 
 > **Experimental:** `openai/mcpfs` is an early developer preview (read-only Linux FUSE 3 / virtio-fs mount). Use with trusted MCP servers only.
 
-![mcpfs explainer](examples/mcpfs/mcpfs-explainer.gif)
-
 `skills-over-mcp` is directly compatible with [`openai/mcpfs`](https://github.com/openai/mcpfs), which mounts MCP servers as a read-only Linux FUSE / QEMU virtio-fs filesystem exposing `skills/`, `resources/`, and `tools/`.
 
 - **Skills (`skills/<slug>/SKILL.md`)**: Every skill is served deterministically with `skill://<slug>/SKILL.md` URIs, `mimeType: "text/markdown"`, byte `size`, and `sha256:` digests in `skill://index.json`.
