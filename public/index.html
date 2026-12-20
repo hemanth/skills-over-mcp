@@ -1133,7 +1133,7 @@ resources/read = full content of A             // one at a time</pre>
         const input = document.getElementById('cmdInput');
         input.disabled = false;
         input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); go(); } });
-        input.focus();
+        input.focus({ preventScroll: true });
       } catch (e) {
         log('error', 'Failed to connect');
       }
